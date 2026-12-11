@@ -130,8 +130,8 @@ static class Topmost
 
 sealed class Settings
 {
-    public uint HotkeyMod = Native.MOD_CONTROL;
-    public uint HotkeyVk = (uint)Keys.T;
+    public uint HotkeyMod = Native.MOD_CONTROL | Native.MOD_ALT;
+    public uint HotkeyVk = (uint)Keys.Q;
     public bool EnableFrame = true;
     public bool ShowInMenu = true;           // 标题栏右键菜单里显示"总在最前面"
     public bool AccentColor = false;        // 颜色模式：Windows 默认（系统强调色）/ 自定义（默认 #3A5F4B）
@@ -165,8 +165,8 @@ sealed class Settings
                 else if (k == "round_corners") s.RoundCorners = v == "1";
             }
             // 手改文件容易写出注册不上的值，这里兜回默认
-            if (s.HotkeyVk == 0) s.HotkeyVk = (uint)Keys.T;
-            if (s.HotkeyMod == 0) s.HotkeyMod = Native.MOD_CONTROL;
+            if (s.HotkeyVk == 0) s.HotkeyVk = (uint)Keys.Q;
+            if (s.HotkeyMod == 0) s.HotkeyMod = Native.MOD_CONTROL | Native.MOD_ALT;
             s.FrameOpacity = Math.Max(0, Math.Min(100, s.FrameOpacity));
             s.FrameThickness = Math.Max(1, Math.Min(20, s.FrameThickness));
         }
