@@ -16,21 +16,21 @@ using Microsoft.Win32;
 static class Native
 {
     public const int GWL_EXSTYLE = -20, WS_EX_TOPMOST = 0x8, WM_HOTKEY = 0x0312;
-    public const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4;
-    public const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10;
+    public const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_NOREPEAT = 0x4000;
+    public const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40;
     public static readonly IntPtr HWND_TOPMOST = (IntPtr)(-1), HWND_NOTOPMOST = (IntPtr)(-2), HWND_BROADCAST = (IntPtr)0xFFFF;
 
-    public const int WS_POPUP = unchecked((int)0x80000000), WS_VISIBLE = 0x10000000, WS_DISABLED = 0x08000000;
+    public const int WS_POPUP = unchecked((int)0x80000000), WS_DISABLED = 0x08000000;
     public const int WS_EX_LAYERED = 0x80000, WS_EX_TRANSPARENT = 0x20, WS_EX_NOACTIVATE = 0x08000000;
-    public const int WS_EX_TOOLWINDOW = 0x80, WS_EX_TOPMOST_FLAG = 0x8;
-    public const int ULW_ALPHA = 2, SW_SHOWNA = 8;
+    public const int WS_EX_TOOLWINDOW = 0x80;
+    public const int ULW_ALPHA = 2, GW_HWNDPREV = 3;
 
-    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9, DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9, DWMWA_CLOAKED = 14, DWMWA_WINDOW_CORNER_PREFERENCE = 33;
 
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003, EVENT_SYSTEM_MENUPOPUPSTART = 0x0006, EVENT_SYSTEM_MENUPOPUPEND = 0x0007;
     public const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B, EVENT_SYSTEM_MINIMIZESTART = 0x0016, EVENT_SYSTEM_MINIMIZEEND = 0x0017;
-    public const uint EVENT_OBJECT_DESTROY = 0x8001, EVENT_OBJECT_FOCUS = 0x8005, EVENT_OBJECT_LOCATIONCHANGE = 0x800B, EVENT_OBJECT_INVOKED = 0x8013;
-    public const int OBJID_SYSMENU = -1;
+    public const uint EVENT_OBJECT_DESTROY = 0x8001, EVENT_OBJECT_LOCATIONCHANGE = 0x800B, EVENT_OBJECT_INVOKED = 0x8013;
+    public const int OBJID_WINDOW = 0, OBJID_SYSMENU = -1, CHILDID_SELF = 0;
     public const uint WINEVENT_OUTOFCONTEXT = 0, WINEVENT_SKIPOWNPROCESS = 2;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -75,11 +75,15 @@ static class Native
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int index);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+    [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder text, int size);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint RegisterWindowMessage(string name);
@@ -91,8 +95,6 @@ static class Native
     [DllImport("user32.dll")]
     public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr dstDC, ref POINT dst, ref SIZE size, IntPtr srcDC, ref POINT src, int key, ref BLENDFUNCTION blend, int flags);
 
-    [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr dc);
     [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
     [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
@@ -118,7 +120,23 @@ static class Native
 
 static class Topmost
 {
-    // 置顶状态以窗口自身的 ex-style 为准：别的程序置顶过的窗口，这里也能正确翻转。
+    static readonly uint ownPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+
+    public static bool CanPin(IntPtr h)
+    {
+        uint pid;
+        if (h == IntPtr.Zero || Native.GetWindowThreadProcessId(h, out pid) == 0 || pid == ownPid ||
+            h == Native.GetDesktopWindow() || h == Native.GetShellWindow()) return false;
+        var name = new StringBuilder(128);
+        if (Native.GetClassName(h, name, name.Capacity) == 0) return false;
+        switch (name.ToString())
+        {
+            case "Progman": case "WorkerW": case "Shell_TrayWnd": case "Shell_SecondaryTrayWnd":
+            case "#32768": case "NotifyIconOverflowWindow": return false;
+            default: return true;
+        }
+    }
+
     public static bool Is(IntPtr h) { return (Native.GetWindowLong(h, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) != 0; }
 
     public static bool Set(IntPtr h, bool on)
@@ -154,24 +172,40 @@ sealed class Settings
                 int i = line.IndexOf('=');
                 if (i <= 0) continue;
                 string k = line.Substring(0, i).Trim(), v = line.Substring(i + 1).Trim();
-                if (k == "hotkey_mod") s.HotkeyMod = uint.Parse(v);
-                else if (k == "hotkey_vk") s.HotkeyVk = uint.Parse(v);
-                else if (k == "enable_frame") s.EnableFrame = v == "1";
-                else if (k == "show_in_menu") s.ShowInMenu = v == "1";
-                else if (k == "accent_color") s.AccentColor = v == "1";
-                else if (k == "frame_color") s.FrameColor = int.Parse(v);
-                else if (k == "frame_opacity") s.FrameOpacity = int.Parse(v);
-                else if (k == "frame_thickness") s.FrameThickness = int.Parse(v);
-                else if (k == "round_corners") s.RoundCorners = v == "1";
+                int n;
+                if (!int.TryParse(v, out n)) continue;
+                switch (k)
+                {
+                    case "hotkey_mod": if (n >= 0 && n <= 7) s.HotkeyMod = (uint)n; break;
+                    case "hotkey_vk": if (n > 0 && n < 255) s.HotkeyVk = (uint)n; break;
+                    case "frame_color": s.FrameColor = n | unchecked((int)0xFF000000); break;
+                    case "frame_opacity": s.FrameOpacity = n; break;
+                    case "frame_thickness": s.FrameThickness = n; break;
+                    case "enable_frame": if (n == 0 || n == 1) s.EnableFrame = n == 1; break;
+                    case "show_in_menu": if (n == 0 || n == 1) s.ShowInMenu = n == 1; break;
+                    case "accent_color": if (n == 0 || n == 1) s.AccentColor = n == 1; break;
+                    case "round_corners": if (n == 0 || n == 1) s.RoundCorners = n == 1; break;
+                }
             }
-            // 手改文件容易写出注册不上的值，这里兜回默认
-            if (s.HotkeyVk == 0) s.HotkeyVk = (uint)Keys.Q;
-            if (s.HotkeyMod == 0) s.HotkeyMod = Native.MOD_CONTROL | Native.MOD_ALT;
+            if (!ValidHotkey(s.HotkeyMod, s.HotkeyVk))
+            {
+                s.HotkeyMod = Native.MOD_CONTROL | Native.MOD_ALT;
+                s.HotkeyVk = (uint)Keys.Q;
+            }
             s.FrameOpacity = Math.Max(0, Math.Min(100, s.FrameOpacity));
             s.FrameThickness = Math.Max(1, Math.Min(20, s.FrameThickness));
         }
         catch { s = new Settings(); }
         return s;
+    }
+
+    public static bool ValidHotkey(uint mod, uint vk)
+    {
+        Keys key = (Keys)vk;
+        if (key == Keys.F12 || key == Keys.LWin || key == Keys.RWin ||
+            key == Keys.ControlKey || key == Keys.ShiftKey || key == Keys.Menu ||
+            (key >= Keys.LShiftKey && key <= Keys.RMenu)) return false;
+        return mod == 0 ? key >= Keys.F1 && key <= Keys.F24 : mod <= 7 && vk >= 8 && vk < 255;
     }
 
     public void Save(string path)
@@ -223,6 +257,7 @@ static class SystemMenu
     const uint MIIM_STATE = 0x1, MIIM_ID = 0x2, MIIM_DATA = 0x20, MIIM_STRING = 0x40;
     const uint MFS_CHECKED = 0x8;
     const string TEXT = "总在最前面";
+    static readonly HashSet<IntPtr> installed = new HashSet<IntPtr>();
 
     static bool Exists(IntPtr menu) { return Native.GetMenuState(menu, ToggleId, MF_BYCOMMAND) != 0xFFFFFFFF; }
 
@@ -240,14 +275,11 @@ static class SystemMenu
         return menu != IntPtr.Zero && Exists(menu) && IsOurs(menu);
     }
 
-    // 关掉这个功能时，把所有窗口菜单里我们插进去的那项删掉
+    // 只访问本次运行插入或接管过的菜单，避免为其他进程创建系统菜单。
     public static void RemoveEverywhere()
     {
-        Native.EnumWindows(delegate(IntPtr h, IntPtr p)
-        {
-            if (Present(h)) Native.RemoveMenu(Native.GetSystemMenu(h, false), ToggleId, MF_BYCOMMAND);
-            return true;
-        }, IntPtr.Zero);
+        foreach (IntPtr h in installed) Update(h, false, false);
+        installed.Clear();
     }
 
     public static void Update(IntPtr hwnd, bool show, bool pinned)
@@ -272,23 +304,122 @@ static class SystemMenu
         mii.cch = (uint)TEXT.Length;
         mii.dwItemData = (IntPtr)TAG;
 
-        if (!exists) Native.InsertMenuItem(menu, SC_CLOSE, false, ref mii);
-        else if (IsOurs(menu)) { mii.fMask = MIIM_STATE | MIIM_STRING; Native.SetMenuItemInfo(menu, ToggleId, false, ref mii); }
+        if (!exists)
+        {
+            if (!Native.InsertMenuItem(menu, SC_CLOSE, false, ref mii)) return;
+        }
+        else
+        {
+            if (!IsOurs(menu)) return;
+            mii.fMask = MIIM_STATE | MIIM_STRING;
+            Native.SetMenuItemInfo(menu, ToggleId, false, ref mii);
+        }
+        if (installed.Add(hwnd) && installed.Count % 128 == 0)
+            installed.RemoveWhere(delegate(IntPtr h) { return !Native.IsWindow(h); });
     }
 }
 
-// 置顶窗口外面的那圈边框：分层 popup + 逐像素 alpha，环形路径（外圆角矩形减内圆角矩形）。
-// 位置用 DWM 视觉外框外扩 thickness，跟 PowerToys 一样排在目标窗口下面一层，不挡窗口内容。
+// 所有边框在同一 UI 线程绘制。UpdateLayeredWindow 复制像素后即可复用这块内存。
+sealed class FrameBuffer : IDisposable
+{
+    IntPtr dc, dib, old, bits;
+    int width, height, lastUse;
+
+    public void ReleaseIfIdle()
+    {
+        if (dc != IntPtr.Zero && unchecked(Environment.TickCount - lastUse) >= 1000) Dispose();
+    }
+
+    public void Dispose()
+    {
+        if (old != IntPtr.Zero) Native.SelectObject(dc, old);
+        if (dib != IntPtr.Zero) Native.DeleteObject(dib);
+        if (dc != IntPtr.Zero) Native.DeleteDC(dc);
+        old = dib = dc = bits = IntPtr.Zero;
+        width = height = 0;
+    }
+
+    bool Reserve(int w, int h)
+    {
+        lastUse = Environment.TickCount;
+        if (width >= w && height >= h) return true;
+        Dispose();
+        // 按 128 像素扩容，限制异常窗口申请的内存。
+        if (w > 32768 || h > 32768) return false;
+        int cw = (w + 127) & ~127, ch = (h + 127) & ~127;
+        if ((long)cw * ch * 4 > 160L * 1024 * 1024) return false;
+        var bmi = new Native.BITMAPINFOHEADER {
+            biSize = (uint)Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER)),
+            biWidth = cw, biHeight = -ch, biPlanes = 1, biBitCount = 32
+        };
+        dc = Native.CreateCompatibleDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero) return false;
+        dib = Native.CreateDIBSection(dc, ref bmi, 0, out bits, IntPtr.Zero, 0);
+        if (dib != IntPtr.Zero && bits != IntPtr.Zero) old = Native.SelectObject(dc, dib);
+        if (old == IntPtr.Zero) { Dispose(); return false; }
+        width = cw;
+        height = ch;
+        return true;
+    }
+
+    public bool Paint(IntPtr hwnd, Native.RECT rect, int thickness, int radius, int argb, int opacity)
+    {
+        int w = rect.Right - rect.Left, h = rect.Bottom - rect.Top;
+        if (!Reserve(w, h)) return false;
+        try
+        {
+            using (var bmp = new Bitmap(w, h, width * 4, PixelFormat.Format32bppPArgb, bits))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                DrawRing(g, w, h, thickness, radius, argb, opacity);
+            }
+            var dst = new Native.POINT { x = rect.Left, y = rect.Top };
+            var src = new Native.POINT();
+            var sz = new Native.SIZE { cx = w, cy = h };
+            var blend = new Native.BLENDFUNCTION { SourceConstantAlpha = 255, AlphaFormat = 1 };
+            return Native.UpdateLayeredWindow(hwnd, IntPtr.Zero, ref dst, ref sz, dc, ref src, 0, ref blend, Native.ULW_ALPHA);
+        }
+        catch (ExternalException) { Dispose(); return false; }
+        catch (OutOfMemoryException) { Dispose(); return false; }
+    }
+
+    public static void DrawRing(Graphics g, int w, int h, int t, int radius, int argb, int opacity)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var path = new GraphicsPath(FillMode.Alternate))
+        using (var brush = new SolidBrush(Color.FromArgb(opacity * 255 / 100, Color.FromArgb(argb))))
+        {
+            AddRect(path, 0, 0, w, h, radius > 0 ? radius + t : 0);
+            AddRect(path, t, t, w - 2 * t, h - 2 * t, radius);
+            g.FillPath(brush, path);
+        }
+    }
+
+    static void AddRect(GraphicsPath p, float x, float y, float w, float h, float r)
+    {
+        if (w <= 0 || h <= 0) return;
+        p.StartFigure();
+        if (r <= 0) { p.AddRectangle(new RectangleF(x, y, w, h)); return; }
+        float d = Math.Min(r * 2, Math.Min(w, h));
+        p.AddArc(x, y, d, d, 180, 90);
+        p.AddArc(x + w - d, y, d, d, 270, 90);
+        p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+        p.AddArc(x, y + h - d, d, d, 90, 90);
+        p.CloseFigure();
+    }
+}
+
 sealed class BorderWindow
 {
     IntPtr hwnd;
-    int lastW = -1, lastH = -1, lastThickness = -1, lastColor, lastOpacity = -1, lastRadius = -1;
+    int lastX, lastY, lastW = -1, lastH = -1, lastThickness, lastColor, lastOpacity, lastRadius;
     bool shown;
 
     public bool Create()
     {
         hwnd = Native.CreateWindowEx(
-            Native.WS_EX_LAYERED | Native.WS_EX_TRANSPARENT | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST_FLAG,
+            Native.WS_EX_LAYERED | Native.WS_EX_TRANSPARENT | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST,
             "STATIC", null, Native.WS_POPUP | Native.WS_DISABLED,
             0, 0, 1, 1, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         return hwnd != IntPtr.Zero;
@@ -299,33 +430,50 @@ sealed class BorderWindow
 
     public void Destroy()
     {
-        if (hwnd != IntPtr.Zero) { Native.DestroyWindow(hwnd); hwnd = IntPtr.Zero; }
+        if (hwnd != IntPtr.Zero) { Native.DestroyWindow(hwnd); hwnd = IntPtr.Zero; shown = false; }
     }
 
     public void Hide()
     {
-        if (hwnd != IntPtr.Zero) { Native.ShowWindow(hwnd, 0); shown = false; }
+        if (shown) { Native.ShowWindow(hwnd, 0); shown = false; }
     }
 
-    public void Apply(IntPtr target, Settings s)
+    public void Apply(IntPtr target, Settings s, FrameBuffer buffer)
     {
         if (hwnd == IntPtr.Zero) return;
-        int t = Math.Max(1, Math.Min(20, s.FrameThickness));
+        int cloaked;
+        if (Native.IsIconic(target) || Native.IsZoomed(target) || !Native.IsWindowVisible(target) ||
+            s.FrameOpacity == 0 || !Topmost.Is(target) ||
+            (Native.DwmGetWindowAttribute(target, Native.DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0))
+        {
+            Hide();
+            return;
+        }
+        int t = s.FrameThickness;
         Native.RECT r;
         if (!FrameRect(target, t, out r)) { Hide(); return; }
         int w = r.Right - r.Left, h = r.Bottom - r.Top;
-        if (w <= 0 || h <= 0) { Hide(); return; }
+        if (w <= 2 * t || h <= 2 * t) { Hide(); return; }
 
         int color = s.EffectiveColor();
         int radius = s.RoundCorners ? CornerRadius(target) : 0;
-        if (w != lastW || h != lastH || t != lastThickness || color != lastColor || s.FrameOpacity != lastOpacity || radius != lastRadius)
+        bool repaint = w != lastW || h != lastH || t != lastThickness ||
+                       color != lastColor || s.FrameOpacity != lastOpacity || radius != lastRadius;
+        if (repaint)
         {
-            Paint(w, h, t, radius, color, s.FrameOpacity);
-            lastW = w; lastH = h; lastThickness = t; lastColor = color; lastOpacity = s.FrameOpacity; lastRadius = radius;
+            if (!buffer.Paint(hwnd, r, t, radius, color, s.FrameOpacity)) { Hide(); return; }
+            lastW = w; lastH = h; lastThickness = t; lastColor = color;
+            lastOpacity = s.FrameOpacity; lastRadius = radius;
         }
-        // 排在目标窗口正下方：边框画在窗口外框之外，所以看得见，又不会盖住窗口内容
-        Native.SetWindowPos(hwnd, IntPtr.Zero, r.Left, r.Top, w, h, Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
-        if (!shown) { Native.ShowWindow(hwnd, Native.SW_SHOWNA); shown = true; }
+        // 重绘已同步位置，只在平移、首次显示或层级变化时额外调用 SetWindowPos。
+        if (!shown || (!repaint && (lastX != r.Left || lastY != r.Top)) ||
+            Native.GetWindow(hwnd, Native.GW_HWNDPREV) != target)
+        {
+            if (!Native.SetWindowPos(hwnd, target, r.Left, r.Top, w, h,
+                Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW)) { Hide(); return; }
+        }
+        shown = true;
+        lastX = r.Left; lastY = r.Top;
     }
 
     static bool FrameRect(IntPtr hwnd, int thickness, out Native.RECT rect)
@@ -340,74 +488,12 @@ sealed class BorderWindow
     }
 
     // Win11 的窗口圆角半径：ROUND=8、ROUNDSMALL=4、DEFAULT=8，其它（Win10/不要圆角）=0
-    static int CornerRadius(IntPtr hwnd)
+    int CornerRadius(IntPtr target)
     {
         int pref;
-        if (Native.DwmGetWindowAttribute(hwnd, Native.DWMWA_WINDOW_CORNER_PREFERENCE, out pref, 4) != 0) return 0;
-        if (pref == 2) return 8;
-        if (pref == 3) return 4;
-        if (pref == 0) return 8;
-        return 0;
-    }
-
-    void Paint(int w, int h, int thickness, int radius, int argb, int opacity)
-    {
-        IntPtr screen = Native.GetDC(IntPtr.Zero);
-        IntPtr memDC = Native.CreateCompatibleDC(screen);
-        var bmi = new Native.BITMAPINFOHEADER();
-        bmi.biSize = (uint)Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER));
-        bmi.biWidth = w;
-        bmi.biHeight = -h;
-        bmi.biPlanes = 1;
-        bmi.biBitCount = 32;
-        IntPtr bits;
-        IntPtr dib = Native.CreateDIBSection(screen, ref bmi, 0, out bits, IntPtr.Zero, 0);
-        Native.ReleaseDC(IntPtr.Zero, screen);
-        IntPtr old = Native.SelectObject(memDC, dib);
-
-        Color c = Color.FromArgb(argb);
-        int alpha = Math.Max(0, Math.Min(100, opacity)) * 255 / 100;
-
-        using (var bmp = new Bitmap(w, h, w * 4, PixelFormat.Format32bppArgb, bits))
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            using (var path = RingPath(w, h, thickness, radius))
-            using (var brush = new SolidBrush(Color.FromArgb(alpha, c.R, c.G, c.B)))
-                g.FillPath(brush, path);
-        }
-
-        var dst = new Native.POINT();
-        var src = new Native.POINT();
-        var sz = new Native.SIZE { cx = w, cy = h };
-        var blend = new Native.BLENDFUNCTION { BlendOp = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
-        Native.UpdateLayeredWindow(hwnd, IntPtr.Zero, ref dst, ref sz, memDC, ref src, 0, ref blend, Native.ULW_ALPHA);
-
-        Native.SelectObject(memDC, old);
-        Native.DeleteObject(dib);
-        Native.DeleteDC(memDC);
-    }
-
-    static GraphicsPath RingPath(int w, int h, int thickness, int radius)
-    {
-        var path = new GraphicsPath(FillMode.Alternate);
-        path.AddPath(RoundRect(0, 0, w, h, radius + thickness), false);
-        path.AddPath(RoundRect(thickness, thickness, w - 2 * thickness, h - 2 * thickness, radius), false);
-        return path;
-    }
-
-    static GraphicsPath RoundRect(float x, float y, float w, float h, float r)
-    {
-        var p = new GraphicsPath();
-        if (r <= 0.5f || w <= 0 || h <= 0) { p.AddRectangle(new RectangleF(x, y, Math.Max(0, w), Math.Max(0, h))); return p; }
-        float d = Math.Min(r * 2, Math.Min(w, h));
-        p.AddArc(x, y, d, d, 180, 90);
-        p.AddArc(x + w - d, y, d, d, 270, 90);
-        p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-        p.AddArc(x, y + h - d, d, d, 90, 90);
-        p.CloseFigure();
-        return p;
+        if (Native.DwmGetWindowAttribute(target, Native.DWMWA_WINDOW_CORNER_PREFERENCE, out pref, 4) != 0) return 0;
+        int radius = pref == 3 ? 4 : (pref == 0 || pref == 2 ? 8 : 0);
+        return (int)Math.Round(radius * Native.GetDpiForWindow(hwnd) / 96.0);
     }
 }
 
@@ -421,7 +507,7 @@ sealed class HotkeyWindow : NativeWindow
     public bool Register(uint mod, uint vk)
     {
         Native.UnregisterHotKey(Handle, ID);
-        return Native.RegisterHotKey(Handle, ID, mod, vk);
+        return Native.RegisterHotKey(Handle, ID, mod | Native.MOD_NOREPEAT, vk);
     }
 
     public void Unregister() { Native.UnregisterHotKey(Handle, ID); }
@@ -429,6 +515,7 @@ sealed class HotkeyWindow : NativeWindow
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == Native.WM_HOTKEY && m.WParam == (IntPtr)ID) app.ToggleForeground();
+        else if (Program.WM_EXIT != 0 && m.Msg == (int)Program.WM_EXIT && m.WParam.ToInt64() == System.Diagnostics.Process.GetCurrentProcess().Id) { app.Stop(); return; }
         else if (m.Msg == (int)Program.WM_SHOW_SETTINGS) app.ShowSettings();   // 第二次双击 exe
         base.WndProc(ref m);
     }
@@ -437,7 +524,191 @@ sealed class HotkeyWindow : NativeWindow
 sealed class Pinned
 {
     public IntPtr Hwnd;
+    public uint ProcessId, ThreadId;
+    public bool WasTopmost, Dirty;
     public BorderWindow Border;
+
+    public bool IsCurrent()
+    {
+        uint pid;
+        return Native.GetWindowThreadProcessId(Hwnd, out pid) == ThreadId && pid == ProcessId;
+    }
+
+    public void RemoveBorder()
+    {
+        if (Border != null) { Border.Destroy(); Border = null; }
+        Dirty = false;
+    }
+
+    public string Title()
+    {
+        var text = new StringBuilder(128);
+        if (IsCurrent()) Native.GetWindowText(Hwnd, text, text.Capacity);
+        string title = text.ToString().Trim();
+        if (title.Length == 0) title = "无标题窗口 (PID " + ProcessId + ")";
+        if (title.Length > 48) title = title.Substring(0, 47) + "…";
+        return title.Replace("&", "&&");
+    }
+}
+
+sealed class PinManager : IDisposable
+{
+    readonly Settings settings;
+    readonly Dictionary<IntPtr, Pinned> pins = new Dictionary<IntPtr, Pinned>();
+    readonly FrameBuffer buffer = new FrameBuffer();
+    readonly Native.WinEventDelegate callback;
+    readonly List<IntPtr> hooks = new List<IntPtr>();
+    readonly System.Windows.Forms.Timer check = new System.Windows.Forms.Timer { Interval = 500 };
+    readonly System.Windows.Forms.Timer redraw = new System.Windows.Forms.Timer { Interval = 16 };
+
+    public PinManager(Settings settings)
+    {
+        this.settings = settings;
+        callback = OnWinEvent;
+        check.Tick += delegate {
+            foreach (Pinned p in Snapshot()) Refresh(p);
+            buffer.ReleaseIfIdle();
+        };
+        redraw.Tick += delegate {
+            redraw.Stop();
+            foreach (Pinned p in Snapshot()) if (p.Dirty) Refresh(p);
+        };
+    }
+
+    public List<Pinned> Snapshot() { return new List<Pinned>(pins.Values); }
+    public bool Contains(IntPtr h) { return pins.ContainsKey(h); }
+
+    public bool Toggle(IntPtr h)
+    {
+        Pinned p;
+        if (pins.TryGetValue(h, out p)) return Unpin(p);
+        if (!Topmost.CanPin(h)) return true;
+        p = new Pinned { Hwnd = h };
+        p.ThreadId = Native.GetWindowThreadProcessId(h, out p.ProcessId);
+        if (p.ThreadId == 0) return false;
+        p.WasTopmost = Topmost.Is(h);
+        if (!p.WasTopmost && !Topmost.Set(h, true)) return false;
+        pins.Add(h, p);
+        if (pins.Count == 1) { UpdateHooks(); check.Start(); }
+        Refresh(p);
+        if (settings.ShowInMenu && p.IsCurrent()) SystemMenu.Update(h, true, true);
+        return true;
+    }
+
+    public bool Unpin(Pinned p)
+    {
+        Pinned current;
+        if (!pins.TryGetValue(p.Hwnd, out current) || current != p) return true;
+        if (p.IsCurrent())
+        {
+            if (Topmost.Is(p.Hwnd) != p.WasTopmost && !Topmost.Set(p.Hwnd, p.WasTopmost))
+                return false;
+            if (settings.ShowInMenu) SystemMenu.Update(p.Hwnd, true, false);
+        }
+        Drop(p);
+        return true;
+    }
+
+    public bool UnpinAll()
+    {
+        bool ok = true;
+        foreach (Pinned p in Snapshot()) if (!Unpin(p)) ok = false;
+        return ok;
+    }
+
+    void Drop(Pinned p)
+    {
+        pins.Remove(p.Hwnd);
+        p.RemoveBorder();
+        if (pins.Count == 0)
+        {
+            redraw.Stop();
+            check.Stop();
+            UpdateHooks();
+            buffer.Dispose();
+        }
+    }
+
+    void Hook(uint first, uint last)
+    {
+        IntPtr hook = Native.SetWinEventHook(first, last, IntPtr.Zero, callback, 0, 0,
+            Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+        if (hook != IntPtr.Zero) hooks.Add(hook);
+    }
+
+    void UpdateHooks()
+    {
+        foreach (IntPtr hook in hooks) Native.UnhookWinEvent(hook);
+        hooks.Clear();
+        if (pins.Count == 0) return;
+        Hook(Native.EVENT_OBJECT_DESTROY, Native.EVENT_OBJECT_DESTROY);
+        Hook(Native.EVENT_SYSTEM_MINIMIZESTART, Native.EVENT_SYSTEM_MINIMIZEEND);
+        if (!settings.EnableFrame) return;
+        Hook(Native.EVENT_OBJECT_LOCATIONCHANGE, Native.EVENT_OBJECT_LOCATIONCHANGE);
+        Hook(Native.EVENT_SYSTEM_MOVESIZEEND, Native.EVENT_SYSTEM_MOVESIZEEND);
+    }
+
+    void OnWinEvent(IntPtr hook, uint evt, IntPtr h, int obj, int child, uint thread, uint time)
+    {
+        Pinned p;
+        if (!pins.TryGetValue(h, out p)) return;
+        if ((evt == Native.EVENT_OBJECT_DESTROY || evt == Native.EVENT_OBJECT_LOCATIONCHANGE) &&
+            (obj != Native.OBJID_WINDOW || child != Native.CHILDID_SELF)) return;
+        switch (evt)
+        {
+            case Native.EVENT_OBJECT_DESTROY:
+                Drop(p);
+                break;
+            case Native.EVENT_OBJECT_LOCATIONCHANGE:
+                p.Dirty = true;
+                if (!redraw.Enabled) redraw.Start();
+                break;
+            case Native.EVENT_SYSTEM_MINIMIZESTART:
+                p.Dirty = false;
+                if (p.Border != null) p.Border.Hide();
+                break;
+            case Native.EVENT_SYSTEM_MINIMIZEEND:
+            case Native.EVENT_SYSTEM_MOVESIZEEND:
+                Refresh(p);
+                break;
+        }
+    }
+
+    void Refresh(Pinned p)
+    {
+        p.Dirty = false;
+        if (!p.IsCurrent()) { Drop(p); return; }
+        IntPtr h = p.Hwnd;
+        if (Native.IsWindowVisible(h) && !Native.IsIconic(h) && !Topmost.Is(h)) Topmost.Set(h, true);
+        if (!settings.EnableFrame) { p.RemoveBorder(); return; }
+        if (p.Border == null)
+        {
+            var border = new BorderWindow();
+            if (!border.Create()) return;
+            p.Border = border;
+        }
+        p.Border.Apply(h, settings, buffer);
+    }
+
+    public void RefreshFrames(bool enabledChanged)
+    {
+        if (enabledChanged)
+        {
+            redraw.Stop();
+            UpdateHooks();
+            if (!settings.EnableFrame) buffer.Dispose();
+        }
+        foreach (Pinned p in Snapshot()) Refresh(p);
+    }
+
+    public void Dispose()
+    {
+        UnpinAll();
+        foreach (Pinned p in Snapshot()) Drop(p);
+        redraw.Dispose();
+        check.Dispose();
+        buffer.Dispose();
+    }
 }
 
 sealed class SettingsForm : Form
@@ -446,8 +717,8 @@ sealed class SettingsForm : Form
     readonly TextBox hk, colorBox;
     readonly ComboBox colorMode;
     readonly Button pickButton;
+    readonly Panel preview = new Panel();
     readonly NumericUpDown opacityBox, thicknessBox;
-    bool syncing;
 
     public SettingsForm(App app)
     {
@@ -455,7 +726,10 @@ sealed class SettingsForm : Form
         Settings s = app.Settings;
 
         Text = "wintop 设置";
-        ClientSize = new Size(380, 322);
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(380, 398);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -514,11 +788,31 @@ sealed class SettingsForm : Form
         Controls.Add(inMenu);
 
         var auto = new CheckBox { Left = 148, Top = 282, Width = 196, Text = "开机自启", Checked = app.IsAutostart };
-        auto.CheckedChanged += delegate { app.SetAutostart(((CheckBox)auto).Checked); };
+        bool reverting = false;
+        auto.CheckedChanged += delegate {
+            if (reverting || app.SetAutostart(auto.Checked)) return;
+            reverting = true;
+            auto.Checked = app.IsAutostart;
+            reverting = false;
+        };
         Controls.Add(auto);
 
+        preview.SetBounds(16, 320, 344, 62);
+        preview.BackColor = SystemColors.Window;
+        preview.Paint += delegate(object sender, PaintEventArgs e) {
+            int w = preview.ClientSize.Width, h = preview.ClientSize.Height;
+            if (s.EnableFrame)
+                FrameBuffer.DrawRing(e.Graphics, w, h, Math.Min(h / 3, s.FrameThickness),
+                    s.RoundCorners ? (int)(8 * e.Graphics.DpiX / 96) : 0, s.EffectiveColor(), s.FrameOpacity);
+            TextRenderer.DrawText(e.Graphics, s.EnableFrame ? "边框预览" : "边框已关闭", Font,
+                preview.ClientRectangle, SystemColors.WindowText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        };
+        Controls.Add(preview);
+        ResumeLayout(true);
         Deactivate += delegate { app.ResumeHotkey(); };   // 切走时不管焦点在不在快捷键框，都把热键恢复
     }
+
+    public void RefreshPreview() { preview.Invalidate(); }
 
     static Label Lbl(string text, int x, int y) { return new Label { Left = x, Top = y, AutoSize = true, Text = text }; }
 
@@ -537,7 +831,7 @@ sealed class SettingsForm : Form
         if ((e.Modifiers & Keys.Alt) != 0) mod |= Native.MOD_ALT;
         if ((e.Modifiers & Keys.Shift) != 0) mod |= Native.MOD_SHIFT;
         // 不带修饰键时只接受功能键这类非输入键，避免把普通打字键抢成全局热键
-        if (mod == 0 && e.KeyCode < Keys.F1) return;
+        if (!Settings.ValidHotkey(mod, (uint)e.KeyCode)) return;
 
         app.SetHotkey(mod, (uint)e.KeyCode);
         hk.Text = app.Settings.HotkeyText();
@@ -546,7 +840,8 @@ sealed class SettingsForm : Form
 
     void OnColorMode(object sender, EventArgs e)
     {
-        app.SetFrameOptions(((ComboBox)sender).SelectedIndex == 0, null, null, null, null);
+        if (app.Settings.AccentColor != (colorMode.SelectedIndex == 0))
+            app.SetFrameOptions(colorMode.SelectedIndex == 0, null, null, null, null);
         SyncColorControls();
     }
 
@@ -560,9 +855,8 @@ sealed class SettingsForm : Form
     void ApplyHex()
     {
         int argb;
-        if (!syncing && TryParseHex(colorBox.Text, out argb))
+        if (colorBox.Modified && TryParseHex(colorBox.Text, out argb))
         {
-            if (app.Settings.AccentColor) colorMode.SelectedIndex = 1;   // 粘了自定义色就自动切过去
             app.SetFrameOptions(false, argb, null, null, null);
         }
         SyncColorControls();
@@ -573,7 +867,6 @@ sealed class SettingsForm : Form
         using (var d = new ColorDialog { Color = Color.FromArgb(app.Settings.FrameColor), FullOpen = true })
         {
             if (d.ShowDialog(this) != DialogResult.OK) return;
-            if (app.Settings.AccentColor) colorMode.SelectedIndex = 1;   // 选了具体颜色就切到自定义，不然看不出效果
             app.SetFrameOptions(false, d.Color.ToArgb(), null, null, null);
             SyncColorControls();
         }
@@ -581,14 +874,14 @@ sealed class SettingsForm : Form
 
     void SyncColorControls()
     {
-        syncing = true;
         Settings s = app.Settings;
-        Color c = Color.FromArgb(s.AccentColor ? s.EffectiveColor() : s.FrameColor);
+        colorMode.SelectedIndex = s.AccentColor ? 0 : 1;
+        Color c = Color.FromArgb(s.EffectiveColor());
         colorBox.Text = string.Format("#{0:X2}{1:X2}{2:X2}", c.R, c.G, c.B);
         colorBox.BackColor = c;
         colorBox.ForeColor = (0.299 * c.R + 0.587 * c.G + 0.114 * c.B) > 140 ? Color.Black : Color.White;
 
-        syncing = false;
+        colorBox.Modified = false;
     }
 
     static bool TryParseHex(string text, out int argb)
@@ -613,12 +906,13 @@ sealed class App : ApplicationContext
     readonly NotifyIcon tray;
     readonly Icon icon;
     readonly HotkeyWindow hotkey;
-    readonly System.Windows.Forms.Timer timer;
-    readonly Dictionary<IntPtr, Pinned> pinned = new Dictionary<IntPtr, Pinned>();
+    readonly PinManager pins;
+    readonly ContextMenuStrip menu = new ContextMenuStrip();
+    bool stopped;
     readonly Native.WinEventDelegate winEventProc;   // 必须保住引用，否则回调会被 GC
     readonly List<IntPtr> winEventHooks = new List<IntPtr>();
     SettingsForm form;
-    IntPtr lastMenuWindow, lastForeground;
+    IntPtr lastMenuWindow;
 
     public Settings Settings { get; private set; }
 
@@ -631,9 +925,8 @@ sealed class App : ApplicationContext
         hotkey = new HotkeyWindow(this);
         winEventProc = OnWinEvent;
 
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("设置…", null, OnSettings);
-        menu.Items.Add("退出", null, OnExit);
+        pins = new PinManager(Settings);
+        menu.Opening += delegate { BuildMenu(); };
         tray = new NotifyIcon
         {
             Icon = icon,
@@ -643,13 +936,7 @@ sealed class App : ApplicationContext
         };
         tray.MouseClick += OnTrayClick;
 
-        // 兜底：窗口关掉/最小化/TOP 被系统重置这类事，500ms 内一定纠正
-        timer = new System.Windows.Forms.Timer { Interval = 500 };
-        timer.Tick += OnTick;
-        timer.Start();
-
-        SubscribeWinEvents();
-        SystemMenu.Update(Native.GetForegroundWindow(), Settings.ShowInMenu, false);
+        UpdateMenuHooks();
 
         if (!hotkey.Register(Settings.HotkeyMod, Settings.HotkeyVk))
             tray.ShowBalloonTip(6000, "wintop", "热键 " + Settings.HotkeyText() + " 注册失败（被别的程序占用），去托盘设置里换一个。", ToolTipIcon.Warning);
@@ -668,167 +955,74 @@ sealed class App : ApplicationContext
         catch { return SystemIcons.Application; }
     }
 
-    void SubscribeWinEvents()
+    void BuildMenu()
     {
-        uint[] events = {
-            Native.EVENT_OBJECT_LOCATIONCHANGE, Native.EVENT_SYSTEM_MINIMIZESTART, Native.EVENT_SYSTEM_MINIMIZEEND,
-            Native.EVENT_SYSTEM_MOVESIZEEND, Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_OBJECT_DESTROY,
-            Native.EVENT_OBJECT_FOCUS, Native.EVENT_SYSTEM_MENUPOPUPSTART, Native.EVENT_SYSTEM_MENUPOPUPEND,
-            Native.EVENT_OBJECT_INVOKED,
-        };
-        foreach (uint e in events)
+        while (menu.Items.Count > 0) menu.Items[0].Dispose();
+        List<Pinned> windows = pins.Snapshot();
+        menu.Items.Add(new ToolStripMenuItem("当前置顶窗口 (" + windows.Count + ")") { Enabled = false });
+        foreach (Pinned p in windows)
+        {
+            Pinned target = p;
+            var item = new ToolStripMenuItem(p.Title()) { Checked = true };
+            item.ToolTipText = p.WasTopmost ? "解除管理，保留原有置顶" : "取消置顶";
+            item.Click += delegate { if (!pins.Unpin(target)) NotifyFailure(); };
+            menu.Items.Add(item);
+        }
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("取消全部置顶", null, delegate { if (!pins.UnpinAll()) NotifyFailure(); }).Enabled = windows.Count > 0;
+        menu.Items.Add("设置…", null, OnSettings);
+        menu.Items.Add("退出", null, delegate { Stop(); });
+    }
+
+    void UpdateMenuHooks()
+    {
+        foreach (IntPtr hook in winEventHooks) Native.UnhookWinEvent(hook);
+        winEventHooks.Clear();
+        lastMenuWindow = IntPtr.Zero;
+        if (!Settings.ShowInMenu || stopped) return;
+        foreach (uint e in new uint[] { Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_MENUPOPUPSTART,
+            Native.EVENT_SYSTEM_MENUPOPUPEND, Native.EVENT_OBJECT_INVOKED })
         {
             IntPtr hook = Native.SetWinEventHook(e, e, IntPtr.Zero, winEventProc, 0, 0,
                 Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
             if (hook != IntPtr.Zero) winEventHooks.Add(hook);
         }
+        IntPtr h = Native.GetForegroundWindow();
+        if (Topmost.CanPin(h)) SystemMenu.Update(h, true, pins.Contains(h));
     }
 
     void OnWinEvent(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
     {
-        if (evt == Native.EVENT_SYSTEM_MENUPOPUPSTART)
-        {
-            // 不靠 idObject 判断（不同 Windows 版本给的 OBJID 不一样），直接看这个窗口的菜单里有没有我们那项
-            if (hwnd != IntPtr.Zero)
-            {
-                SystemMenu.Update(hwnd, Settings.ShowInMenu, IsPinned(hwnd));
-                if (SystemMenu.Present(hwnd)) lastMenuWindow = hwnd;
-            }
-            return;
-        }
-        if (evt == Native.EVENT_SYSTEM_MENUPOPUPEND)
-        {
-            if (idObject == Native.OBJID_SYSMENU && hwnd == lastMenuWindow) lastMenuWindow = IntPtr.Zero;
-            return;
-        }
-        if (evt == Native.EVENT_OBJECT_INVOKED)
-        {
-            if (idChild != (int)SystemMenu.ToggleId) return;
-            IntPtr target = ResolveMenuTarget(hwnd);
-            if (target != IntPtr.Zero) Toggle(target);
-            return;
-        }
-        if (hwnd == IntPtr.Zero) return;
-
+        if (!Settings.ShowInMenu || stopped) return;
         switch (evt)
         {
-            case Native.EVENT_OBJECT_LOCATIONCHANGE:
-            case Native.EVENT_SYSTEM_MOVESIZEEND:
-                UpdateBorder(hwnd);
-                break;
-            case Native.EVENT_SYSTEM_MINIMIZESTART:
-                if (pinned.ContainsKey(hwnd) && pinned[hwnd].Border != null) pinned[hwnd].Border.Hide();
-                break;
-            case Native.EVENT_SYSTEM_MINIMIZEEND:
-                if (pinned.ContainsKey(hwnd))
-                {
-                    Topmost.Set(hwnd, true);   // 有些程序还原后会把 TOPMOST 丢掉
-                    UpdateBorder(hwnd);
-                }
-                break;
-            case Native.EVENT_OBJECT_DESTROY:
-                Drop(hwnd);
-                break;
-            case Native.EVENT_OBJECT_FOCUS:
-                foreach (IntPtr h in pinned.Keys)   // TOP 被别的程序重置时补回来
-                    if (!Topmost.Is(h)) Topmost.Set(h, true);
-                break;
             case Native.EVENT_SYSTEM_FOREGROUND:
-                // 像 PowerToys 一样，窗口一拿到前台就把菜单项插进去，右键菜单弹出时它已经在里面
-                lastForeground = hwnd;
-                SystemMenu.Update(hwnd, Settings.ShowInMenu, IsPinned(hwnd));
+            case Native.EVENT_SYSTEM_MENUPOPUPSTART:
+                if (!Topmost.CanPin(hwnd)) return;
+                SystemMenu.Update(hwnd, true, pins.Contains(hwnd));
+                if (evt == Native.EVENT_SYSTEM_MENUPOPUPSTART && SystemMenu.Present(hwnd)) lastMenuWindow = hwnd;
+                break;
+            case Native.EVENT_SYSTEM_MENUPOPUPEND:
+                if (hwnd == lastMenuWindow) lastMenuWindow = IntPtr.Zero;
+                break;
+            case Native.EVENT_OBJECT_INVOKED:
+                if (idChild != (int)SystemMenu.ToggleId) return;
+                IntPtr target = hwnd;
+                if (target == IntPtr.Zero || !SystemMenu.Present(target)) target = lastMenuWindow;
+                if (target == IntPtr.Zero && idObject == Native.OBJID_SYSMENU) target = Native.GetForegroundWindow();
+                if (target != IntPtr.Zero && SystemMenu.Present(target) && !pins.Toggle(target)) NotifyFailure();
                 break;
         }
     }
 
-    // 谁的系统菜单里有我们那项，就把命令发给谁
-    IntPtr ResolveMenuTarget(IntPtr eventWindow)
+    void NotifyFailure()
     {
-        if (lastMenuWindow != IntPtr.Zero && Native.IsWindow(lastMenuWindow) && SystemMenu.Present(lastMenuWindow)) return lastMenuWindow;
-        if (lastForeground != IntPtr.Zero && Native.IsWindow(lastForeground) && SystemMenu.Present(lastForeground)) return lastForeground;
-        if (eventWindow != IntPtr.Zero && SystemMenu.Present(eventWindow)) return eventWindow;
-        IntPtr fg = Native.GetForegroundWindow();
-        if (fg != IntPtr.Zero && SystemMenu.Present(fg)) return fg;
-        return IntPtr.Zero;
+        tray.ShowBalloonTip(6000, "wintop", "无法更改置顶状态，请检查窗口是否已关闭或以管理员权限运行。", ToolTipIcon.Warning);
     }
 
     public void ToggleForeground()
     {
-        IntPtr h = Native.GetForegroundWindow();
-        if (h == IntPtr.Zero || h == Native.GetDesktopWindow() || IsOwnWindow(h)) return;
-        Toggle(h);
-    }
-
-    void Toggle(IntPtr h)
-    {
-        if (h == IntPtr.Zero || h == Native.GetDesktopWindow() || IsOwnWindow(h)) return;
-        if (pinned.ContainsKey(h)) Unpin(h);
-        else Pin(h);
-    }
-
-    static bool IsOwnWindow(IntPtr h)
-    {
-        uint pid;
-        Native.GetWindowThreadProcessId(h, out pid);
-        return pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
-    }
-
-    bool IsPinned(IntPtr h) { return pinned.ContainsKey(h); }
-
-    void Pin(IntPtr h)
-    {
-        if (!Topmost.Set(h, true))
-        {
-            // 提升权限的窗口（任务管理器等）UIPI 会拒绝我们改它的 z-order
-            tray.ShowBalloonTip(6000, "wintop", "这个窗口以管理员权限运行，wintop 无法置顶它。需要的话请以管理员身份运行 wintop。", ToolTipIcon.Warning);
-            return;
-        }
-        var p = new Pinned { Hwnd = h };
-        pinned[h] = p;
-        if (Settings.EnableFrame)
-        {
-            p.Border = new BorderWindow();
-            if (!p.Border.Create()) p.Border = null;
-            else p.Border.Apply(h, Settings);
-        }
-        SystemMenu.Update(h, Settings.ShowInMenu, true);
-    }
-
-    void Unpin(IntPtr h)
-    {
-        Pinned p;
-        if (!pinned.TryGetValue(h, out p)) return;
-        if (p.Border != null) { p.Border.Destroy(); p.Border = null; }
-        Topmost.Set(h, false);
-        pinned.Remove(h);
-        SystemMenu.Update(h, Settings.ShowInMenu, false);
-    }
-
-    void Drop(IntPtr h)
-    {
-        Pinned p;
-        if (!pinned.TryGetValue(h, out p)) return;
-        if (p.Border != null) { p.Border.Destroy(); p.Border = null; }
-        pinned.Remove(h);
-    }
-
-    void UpdateBorder(IntPtr h)
-    {
-        Pinned p;
-        if (!pinned.TryGetValue(h, out p) || p.Border == null) return;
-        p.Border.Apply(h, Settings);
-    }
-
-    void OnTick(object sender, EventArgs e)
-    {
-        if (pinned.Count == 0) return;
-        foreach (IntPtr h in new List<IntPtr>(pinned.Keys))
-        {
-            if (!Native.IsWindow(h)) { Drop(h); continue; }
-            if (Native.IsIconic(h) || !Native.IsWindowVisible(h)) { if (pinned[h].Border != null) pinned[h].Border.Hide(); continue; }
-            if (!Topmost.Is(h)) Topmost.Set(h, true);
-            UpdateBorder(h);
-        }
+        if (!stopped && !pins.Toggle(Native.GetForegroundWindow())) NotifyFailure();
     }
 
     // ---- 设置项 ----
@@ -836,15 +1030,13 @@ sealed class App : ApplicationContext
     {
         Settings.EnableFrame = on;
         Settings.Save(null);
-        foreach (Pinned p in pinned.Values)
-        {
-            if (on)
-            {
-                if (p.Border == null) { p.Border = new BorderWindow(); if (!p.Border.Create()) { p.Border = null; continue; } }
-                p.Border.Apply(p.Hwnd, Settings);
-            }
-            else if (p.Border != null) { p.Border.Destroy(); p.Border = null; }
-        }
+        pins.RefreshFrames(true);
+        UpdatePreview();
+    }
+
+    void UpdatePreview()
+    {
+        if (form != null && !form.IsDisposed) form.RefreshPreview();
     }
 
     public void SetFrameOptions(bool? accent, int? color, int? opacity, int? thickness, bool? round)
@@ -855,13 +1047,13 @@ sealed class App : ApplicationContext
         if (thickness.HasValue) Settings.FrameThickness = Math.Max(1, Math.Min(20, thickness.Value));
         if (round.HasValue) Settings.RoundCorners = round.Value;
         Settings.Save(null);
-        foreach (Pinned p in pinned.Values) if (p.Border != null) p.Border.Apply(p.Hwnd, Settings);
+        pins.RefreshFrames(false);
+        UpdatePreview();
     }
 
     public void SetHotkey(uint mod, uint vk)
     {
         uint oldMod = Settings.HotkeyMod, oldVk = Settings.HotkeyVk;
-        hotkey.Unregister();
         if (!hotkey.Register(mod, vk))
         {
             hotkey.Register(oldMod, oldVk);
@@ -885,7 +1077,8 @@ sealed class App : ApplicationContext
     {
         Settings.ShowInMenu = on;
         Settings.Save(null);
-        foreach (IntPtr h in pinned.Keys) SystemMenu.Update(h, on, true);
+        UpdateMenuHooks();
+        if (on) foreach (Pinned p in pins.Snapshot()) if (p.IsCurrent()) SystemMenu.Update(p.Hwnd, true, true);
         if (!on) SystemMenu.RemoveEverywhere();   // 已经插进别的窗口菜单里的也一并清掉
     }
 
@@ -893,17 +1086,33 @@ sealed class App : ApplicationContext
     {
         get
         {
-            using (var key = Registry.CurrentUser.OpenSubKey(RUN_PATH))
-                return key != null && (string)key.GetValue(RUN_NAME) == "\"" + Application.ExecutablePath + "\"";
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RUN_PATH))
+                    return key != null && string.Equals(key.GetValue(RUN_NAME) as string,
+                        "\"" + Application.ExecutablePath + "\"", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (System.Security.SecurityException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (IOException) { return false; }
         }
     }
 
-    public void SetAutostart(bool on)
+    public bool SetAutostart(bool on)
     {
-        using (var key = Registry.CurrentUser.CreateSubKey(RUN_PATH))
+        try
         {
-            if (on) key.SetValue(RUN_NAME, "\"" + Application.ExecutablePath + "\"");
-            else key.DeleteValue(RUN_NAME, false);
+            using (var key = Registry.CurrentUser.CreateSubKey(RUN_PATH))
+            {
+                if (on) key.SetValue(RUN_NAME, "\"" + Application.ExecutablePath + "\"");
+                else key.DeleteValue(RUN_NAME, false);
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("无法更改开机自启设置：" + ex.Message, "wintop");
+            return false;
         }
     }
 
@@ -918,22 +1127,27 @@ sealed class App : ApplicationContext
         form.Activate();
     }
 
-    void OnExit(object sender, EventArgs e)
+    public void Stop()
     {
-        timer.Stop();
-        if (form != null) { form.Dispose(); form = null; }   // 先关设置窗：它的 FormClosing 还要用热键句柄
-        foreach (IntPtr hook in winEventHooks) Native.UnhookWinEvent(hook);
-        winEventHooks.Clear();
+        if (stopped) return;
+        stopped = true;
+        UpdateMenuHooks();
+        if (form != null) { form.Dispose(); form = null; }
+        hotkey.Unregister();
         hotkey.DestroyHandle();
-        foreach (IntPtr h in new List<IntPtr>(pinned.Keys)) Unpin(h);
+        pins.Dispose();
+        if (Settings.ShowInMenu) SystemMenu.RemoveEverywhere();
         tray.Visible = false;
         tray.Dispose();
+        menu.Dispose();
+        if (icon != null && icon != SystemIcons.Application) icon.Dispose();
         ExitThread();
     }
 }
 
 static class Program
 {
+    public static readonly uint WM_EXIT = Native.RegisterWindowMessage("wintop-request-exit");
     public static readonly uint WM_SHOW_SETTINGS = Native.RegisterWindowMessage("wintop-show-settings");
 
     [STAThread]
@@ -952,13 +1166,14 @@ static class Program
             Application.EnableVisualStyles();
             var app = new App();
             if (args.Length == 1 && args[0] == "--settings") app.ShowSettings();   // 快捷方式直接开设置
-            Application.Run(app);
+            try { Application.Run(app); }
+            finally { app.Stop(); }
         }
         return 0;
     }
 
     // 自检：置顶能开关、设置能存能读、边框窗口能画在正确的位置、系统菜单项能插进去。
-    // 退出码 0=通过，2/3/4=置顶哪步不对，5=设置读写不对，6=边框窗口建不出来，7=边框位置不对，8=菜单项没插上。
+    // 2~4 置顶失败，5 设置读写失败，6~7 边框创建或位置错误，8 菜单插入失败，9 边框不可见，10 配置容错失败。
     static int SelfTest()
     {
         using (var f = new Form
@@ -970,6 +1185,7 @@ static class Program
         })
         {
             f.Show();
+            if (!Native.IsWindowVisible(f.Handle)) Native.ShowWindow(f.Handle, 5);
 
             bool before = Topmost.Is(f.Handle);
             Topmost.Set(f.Handle, true);
@@ -983,7 +1199,9 @@ static class Program
             var s = new Settings();
             var border = new BorderWindow();
             if (!border.Create()) return 6;
-            border.Apply(f.Handle, s);
+            Topmost.Set(f.Handle, true);
+            using (var buffer = new FrameBuffer()) border.Apply(f.Handle, s, buffer);
+            if (!Native.IsWindowVisible(border.Handle)) return 9;
 
             Native.RECT frame;
             if (Native.DwmGetWindowAttribute(f.Handle, Native.DWMWA_EXTENDED_FRAME_BOUNDS, out frame, Marshal.SizeOf(typeof(Native.RECT))) != 0)
@@ -1004,7 +1222,7 @@ static class Program
             if (!menuOk) return 8;
         }
 
-        string tmp = Path.Combine(Path.GetTempPath(), "wintop-selftest.ini");
+        string tmp = Path.GetTempFileName();
         try
         {
             var a = new Settings { HotkeyMod = Native.MOD_ALT, HotkeyVk = (uint)Keys.F9, FrameOpacity = 55, FrameThickness = 6, FrameColor = unchecked((int)0xFF112233), RoundCorners = false };
@@ -1012,6 +1230,12 @@ static class Program
             Settings b = Settings.Load(tmp);
             if (b.HotkeyMod != a.HotkeyMod || b.HotkeyVk != a.HotkeyVk || b.FrameOpacity != a.FrameOpacity
                 || b.FrameThickness != a.FrameThickness || b.FrameColor != a.FrameColor || b.RoundCorners != a.RoundCorners) return 5;
+            a.HotkeyMod = 0;
+            a.Save(tmp);
+            File.AppendAllText(tmp, "frame_opacity=bad" + Environment.NewLine);
+            b = Settings.Load(tmp);
+            if (b.HotkeyMod != 0 || b.HotkeyVk != (uint)Keys.F9 || b.FrameThickness != 6 ||
+                b.FrameOpacity != 55 || Settings.ValidHotkey(0, (uint)Keys.Oemcomma)) return 10;
         }
         finally { try { File.Delete(tmp); } catch { } }
         return 0;

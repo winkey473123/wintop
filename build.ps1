@@ -1,4 +1,4 @@
-﻿param([switch]$Install, [switch]$Icon)
+﻿param([switch]$Install, [switch]$Icon, [switch]$Test)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $out = Join-Path $root 'wintop.exe'
@@ -119,20 +119,66 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
 if (-not (Test-Path $csc)) { throw '没找到 csc.exe（.NET Framework 4.x 缺失）' }
 
-Get-Process wintop -ErrorAction SilentlyContinue | Stop-Process -Force   # 运行中的 exe 无法被覆盖
-Start-Sleep -Milliseconds 300
+$manifest = Join-Path $root 'wintop.manifest'
+$stage = Join-Path $root ('wintop-' + [guid]::NewGuid().ToString('N') + '.exe')
+$flags = @('/nologo', '/optimize+', '/platform:anycpu', '/codepage:65001', "/win32manifest:$manifest",
+    '/reference:System.dll', '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll')
+$source = Join-Path $root 'wintop.cs'
 
-& $csc /nologo /target:winexe /optimize+ /platform:anycpu "/win32icon:$iconPath" "/out:$out" `
-    /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
-    (Join-Path $root 'wintop.cs') 2>&1 | Where-Object { $_ -notmatch 'warning CS' }
-if ($LASTEXITCODE) { throw '编译失败' }
+try {
+    & $csc @flags /target:winexe "/win32icon:$iconPath" "/out:$stage" $source
+    if ($LASTEXITCODE) { throw '编译失败' }
+    $p = Start-Process -FilePath $stage -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru
+    if ($p.ExitCode) { throw "自检失败，退出码 $($p.ExitCode)" }
 
-$p = Start-Process -FilePath $out -ArgumentList '--self-test' -Wait -PassThru
-if ($p.ExitCode) { throw "自检失败，退出码 $($p.ExitCode)" }
+    if ($Test) {
+        $testDir = Join-Path ([IO.Path]::GetTempPath()) ('wintop-test-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $testDir | Out-Null
+        $testExe = Join-Path $testDir 'Regression.exe'
+        try {
+            & $csc @flags /target:exe /main:Regression "/out:$testExe" $source (Join-Path $root 'tests\Regression.cs')
+            if ($LASTEXITCODE) { throw '回归测试编译失败' }
+            & $testExe
+            if ($LASTEXITCODE) { throw "回归测试失败，退出码 $LASTEXITCODE" }
+        } finally {
+            Remove-Item -LiteralPath $testExe -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $testDir 'settings.ini') -ErrorAction SilentlyContinue
+            [IO.Directory]::Delete($testDir)
+        }
+    }
+
+    # 自检通过后只通知本路径的实例退出，保留其恢复窗口状态的机会。
+    foreach ($instance in (Get-Process -Name wintop -ErrorAction SilentlyContinue)) {
+        if ($instance.Path -ne $out -or $instance.SessionId -ne (Get-Process -Id $PID).SessionId) { continue }
+        if (-not ('WintopBuild' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WintopBuild
+{
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern uint RegisterWindowMessage(string name);
+    [DllImport("user32.dll")]
+    static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    public static void RequestExit(int pid)
+    {
+        uint msg = RegisterWindowMessage("wintop-request-exit");
+        if (msg != 0) PostMessage((IntPtr)0xffff, msg, (IntPtr)pid, IntPtr.Zero);
+    }
+}
+'@
+        }
+        [WintopBuild]::RequestExit($instance.Id)
+        if (-not $instance.WaitForExit(4000)) { throw '当前实例未响应退出请求，请从托盘退出旧版本后重新编译。' }
+    }
+    if (Test-Path -LiteralPath $out) { [IO.File]::Replace($stage, $out, [NullString]::Value) }
+    else { [IO.File]::Move($stage, $out) }
+} finally {
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage }
+}
 '编译完成：{0}（{1:N0} 字节），自检通过' -f $out, (Get-Item $out).Length
 
 if ($Install) {
-    Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name WindowTop -ErrorAction SilentlyContinue
     Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name wintop -Value ('"' + $out + '"')
     Start-Process -FilePath $out
     '已注册开机自启（wintop）并启动'
